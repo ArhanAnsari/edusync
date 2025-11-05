@@ -1,44 +1,115 @@
 /**
  * AI Utilities for EduSync
+ * Completely rewritten for reliability and robustness
  * Powered by Google Generative AI (Gemini) via Vercel AI SDK
  */
 
-import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { generateText, generateObject, streamText } from 'ai';
+import { generateText, generateObject, streamText, LanguageModel } from 'ai';
 import { z } from 'zod';
+import { initializeGoogleProvider, selectBestModel, isAIAvailable } from './ai-config';
 
-// Validate API Key is available
-if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-  console.warn(
-    '⚠️  WARNING: No Gemini API key found. AI services will not work.\n' +
-    'Please set GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY environment variable.'
-  );
-}
-const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+// Initialize provider once at module load
+let provider: ReturnType<typeof initializeGoogleProvider> | null = null;
+let model: LanguageModel | null = null;
 
-const google = createGoogleGenerativeAI({
-  apiKey: apiKey,
-});
-
-// Get the best available model - using Gemini 2.5 as preferred
-function getModel() {
-  // Try to use Gemini 2.5 Flash (primary choice for balance of speed and quality)
-  try {
-    return google('gemini-2.5-flash');
-  } catch (error) {
-    // First fallback to Gemini 2.5 Pro (for more complex reasoning if Flash is unavailable)
-    try {
-      return google('gemini-2.5-pro');
-    } catch (secondError) {
-      // Second fallback to a stable model if 2.5 isn't available
-      console.warn("Failed to initialize Gemini 2.5 models, falling back to older version");
-      return google('gemini-2.0-flash');
-    }
+/**
+ * Initialize AI provider and model with error handling
+ */
+const initializeAI = () => {
+  if (model) return model; // Already initialized
+  
+  if (!isAIAvailable()) {
+    throw new Error(
+      'AI service not configured. Missing GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY. ' +
+      'Get your API key from https://aistudio.google.com/app/apikey'
+    );
   }
-}
 
-// Initialize Gemini model dynamically
-const model = getModel();
+  try {
+    provider = initializeGoogleProvider();
+    model = selectBestModel(provider);
+    console.log('✅ AI provider and model initialized successfully');
+    return model;
+  } catch (error) {
+    console.error('❌ Failed to initialize AI:', error);
+    throw error;
+  }
+};
+
+/**
+ * Get the current model, initializing if needed
+ */
+const getModel = (): LanguageModel => {
+  if (!model) {
+    return initializeAI();
+  }
+  return model;
+};
+
+/**
+ * Error handler for AI operations
+ */
+const handleAIError = (error: any, operationName: string): Error => {
+  const errorMessage = error?.message || String(error) || 'Unknown error';
+  const errorLower = errorMessage.toLowerCase();
+
+  console.error(`❌ AI Error in ${operationName}:`, error);
+
+  // Authentication errors
+  if (errorLower.includes('api key') || errorLower.includes('401') || errorLower.includes('unauthorized')) {
+    return new Error(
+      'AI authentication failed. Please check your API key. ' +
+      'Visit https://aistudio.google.com/app/apikey to get a valid key.'
+    );
+  }
+
+  // Rate limiting
+  if (errorLower.includes('rate limit') || errorLower.includes('429') || errorLower.includes('quota')) {
+    return new Error(
+      'AI service rate limit exceeded. Please wait a moment and try again.'
+    );
+  }
+
+  // Timeout errors
+  if (errorLower.includes('timeout') || errorLower.includes('deadline')) {
+    return new Error(
+      'AI service response timeout. Please try again with a simpler request.'
+    );
+  }
+
+  // Safety/content filter
+  if (errorLower.includes('safety') || errorLower.includes('block') || errorLower.includes('harmful')) {
+    return new Error(
+      'Your request was blocked by safety filters. Please modify your request and try again.'
+    );
+  }
+
+  // Model errors
+  if (errorLower.includes('model') || errorLower.includes('not found') || errorLower.includes('not available')) {
+    return new Error(
+      'AI model temporarily unavailable. Please try again in a moment.'
+    );
+  }
+
+  // Schema/validation errors
+  if (errorLower.includes('schema') || errorLower.includes('validation') || errorLower.includes('properties')) {
+    return new Error(
+      'AI response validation failed. Please try again with a different request.'
+    );
+  }
+
+  // Connection errors
+  if (errorLower.includes('connection') || errorLower.includes('network') || errorLower.includes('fetch')) {
+    return new Error(
+      'Network error connecting to AI service. Please check your internet connection and try again.'
+    );
+  }
+
+  // Default error
+  return new Error(
+    `AI service error: ${errorMessage}. Please try again later.`
+  );
+};
 
 // ============================================
 // TYPE DEFINITIONS
@@ -86,20 +157,20 @@ export interface StudyRecommendation {
 }
 
 // ============================================
-// QUIZ GENERATION
+// QUIZ GENERATION (Most Important!)
 // ============================================
 
 const quizQuestionSchema = z.object({
-  questions: z.array(
-    z.object({
-      question: z.string().describe('The quiz question text'),
-      options: z.array(z.string()).length(4).describe('Four answer options'),
-      correctAnswer: z.number().min(0).max(3).describe('Index of correct answer (0-3)'),
-      explanation: z.string().describe('Explanation of the correct answer'),
-      difficulty: z.enum(['easy', 'medium', 'hard']).describe('Question difficulty level'),
-      points: z.number().positive().describe('Points awarded for correct answer'),
-    })
-  ),
+  question: z.string().min(10, 'Question must be at least 10 characters'),
+  options: z.array(z.string()).length(4),
+  correctAnswer: z.number().min(0).max(3),
+  explanation: z.string().min(20, 'Explanation required'),
+  difficulty: z.enum(['easy', 'medium', 'hard']),
+  points: z.number().positive(),
+});
+
+const quizSchema = z.object({
+  questions: z.array(quizQuestionSchema).min(1),
 });
 
 export async function generateQuizQuestions(
@@ -107,61 +178,46 @@ export async function generateQuizQuestions(
   numberOfQuestions: number = 5,
   difficulty: 'easy' | 'medium' | 'hard' = 'medium'
 ): Promise<QuizQuestion[]> {
+  if (!topic || topic.trim().length === 0) {
+    throw new Error('Topic cannot be empty');
+  }
+
+  if (numberOfQuestions < 1 || numberOfQuestions > 20) {
+    throw new Error('Number of questions must be between 1 and 20');
+  }
+
   try {
-    // Validate API key before making request
-    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      throw new Error('AI service not configured. Missing API key.');
-    }
+    const currentModel = getModel();
 
     const { object } = await generateObject({
-      model,
-      schema: quizQuestionSchema,
-      prompt: `Generate ${numberOfQuestions} ${difficulty} multiple-choice quiz questions about "${topic}".
-      
-Requirements:
-- Each question should test understanding of the topic
-- Provide exactly 4 answer options for each question
-- Only one answer should be correct
-- Include a clear explanation for the correct answer
-- Assign points based on difficulty: easy (5), medium (10), hard (15)
-- Make questions educational and relevant
-- Avoid trick questions or ambiguous wording
+      model: currentModel,
+      schema: quizSchema,
+      prompt: `Generate exactly ${numberOfQuestions} ${difficulty} multiple-choice quiz questions about "${topic}".
 
-Format the response as a structured JSON object with an array of questions.`,
+IMPORTANT REQUIREMENTS:
+- Each question MUST have exactly 4 answer options
+- Only ONE correct answer per question
+- Provide clear explanations for correct answers
+- Difficulty levels:
+  * easy = 5 points (basic recall)
+  * medium = 10 points (understanding)
+  * hard = 15 points (analysis/application)
+- Make questions educational and clear
+- Avoid trick questions or ambiguous wording
+- Questions should be suitable for students
+
+Format: Return a JSON object with a "questions" array containing exactly ${numberOfQuestions} questions.`,
+      temperature: 0.7,
+      maxTokens: 2000,
     });
 
-    if (!object.questions || object.questions.length === 0) {
-      throw new Error('No questions generated');
+    if (!object?.questions || object.questions.length === 0) {
+      throw new Error('No valid quiz questions were generated. Please try again.');
     }
 
     return object.questions;
   } catch (error) {
-    console.error('Error generating quiz questions:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    
-    if (errorMessage.includes('API key') || errorMessage.includes('401')) {
-      throw new Error('AI service authentication failed. Please check configuration.');
-    }
-    if (errorMessage.includes('rate limit') || errorMessage.includes('429')) {
-      throw new Error('AI service rate limit exceeded. Please try again later.');
-    }
-    if (errorMessage.includes('timeout') || errorMessage.includes('DEADLINE_EXCEEDED')) {
-      throw new Error('AI service timeout. Please try again.');
-    }
-    if (errorMessage.includes('schema') || errorMessage.includes('properties')) {
-      // Handle schema validation errors that might occur with Gemini 2.5
-      throw new Error('Schema error with AI service. Please check the format of your request.');
-    }
-    if (errorMessage.includes('safety') || errorMessage.includes('block')) {
-      // Handle content safety blocks
-      throw new Error('Content blocked by AI safety filters. Please modify your request.');
-    }
-    if (errorMessage.includes('model') || errorMessage.includes('not available')) {
-      // Model availability issues
-      throw new Error('Selected AI model is currently unavailable. System will try to use an alternative model.');
-    }
-    
-    throw new Error(`Failed to generate quiz questions: ${errorMessage}`);
+    throw handleAIError(error, 'generateQuizQuestions');
   }
 }
 
@@ -172,12 +228,12 @@ Format the response as a structured JSON object with an array of questions.`,
 const assignmentSchema = z.object({
   suggestions: z.array(
     z.object({
-      title: z.string().describe('Assignment title'),
-      description: z.string().describe('Detailed assignment description'),
-      difficulty: z.enum(['beginner', 'intermediate', 'advanced']).describe('Difficulty level'),
-      estimatedTime: z.string().describe('Estimated completion time'),
-      learningObjectives: z.array(z.string()).describe('What students will learn'),
-      suggestedDeadline: z.string().describe('Recommended deadline'),
+      title: z.string(),
+      description: z.string(),
+      difficulty: z.enum(['beginner', 'intermediate', 'advanced']),
+      estimatedTime: z.string(),
+      learningObjectives: z.array(z.string()),
+      suggestedDeadline: z.string(),
     })
   ),
 });
@@ -187,64 +243,37 @@ export async function generateAssignmentSuggestions(
   studentLevel: string = 'intermediate',
   numberOfSuggestions: number = 3
 ): Promise<AssignmentSuggestion[]> {
-  try {
-    // Validate API key
-    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      throw new Error('AI service not configured. Missing API key.');
-    }
+  if (!topic || topic.trim().length === 0) {
+    throw new Error('Topic cannot be empty');
+  }
 
-    if (!topic || topic.trim().length === 0) {
-      throw new Error('Topic cannot be empty');
-    }
+  try {
+    const currentModel = getModel();
 
     const { object } = await generateObject({
-      model,
+      model: currentModel,
       schema: assignmentSchema,
-      prompt: `Generate ${numberOfSuggestions} assignment suggestions for ${studentLevel} level students learning about "${topic}".
-      
+      prompt: `Generate ${numberOfSuggestions} practical assignment suggestions for ${studentLevel} level students learning about "${topic}".
+
 Requirements:
-- Create practical, hands-on assignments
-- Include clear learning objectives
-- Provide detailed descriptions
+- Create hands-on, practical assignments
+- Include 3-4 clear learning objectives per assignment
+- Provide detailed descriptions (2-3 sentences)
 - Suggest realistic completion times
 - Make assignments progressive in difficulty
-- Include real-world applications where possible
-
-Format the response as a structured JSON object with an array of assignment suggestions.`,
+- Include real-world applications
+- Assignments should promote active learning`,
+      temperature: 0.7,
+      maxTokens: 1500,
     });
 
-    if (!object.suggestions || object.suggestions.length === 0) {
-      throw new Error('No suggestions generated');
+    if (!object?.suggestions || object.suggestions.length === 0) {
+      throw new Error('No suggestions were generated. Please try again.');
     }
 
     return object.suggestions;
   } catch (error) {
-    console.error('Error generating assignment suggestions:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    
-    if (errorMessage.includes('API key') || errorMessage.includes('401')) {
-      throw new Error('AI service authentication failed. Please check configuration.');
-    }
-    if (errorMessage.includes('rate limit') || errorMessage.includes('429')) {
-      throw new Error('AI service rate limit exceeded. Please try again later.');
-    }
-    if (errorMessage.includes('timeout') || errorMessage.includes('DEADLINE_EXCEEDED')) {
-      throw new Error('AI service timeout. Please try again.');
-    }
-    if (errorMessage.includes('schema') || errorMessage.includes('properties')) {
-      throw new Error('Schema error with AI service. Please check the format of your request.');
-    }
-    if (errorMessage.includes('safety') || errorMessage.includes('block')) {
-      throw new Error('Content blocked by AI safety filters. Please modify your request.');
-    }
-    if (errorMessage.includes('model') || errorMessage.includes('not available')) {
-      throw new Error('Selected AI model is currently unavailable. System will try to use an alternative model.');
-    }
-    if (errorMessage.includes('not configured')) {
-      throw new Error(errorMessage);
-    }
-    
-    throw new Error(`Failed to generate assignment suggestions: ${errorMessage}`);
+    throw handleAIError(error, 'generateAssignmentSuggestions');
   }
 }
 
@@ -253,11 +282,11 @@ Format the response as a structured JSON object with an array of assignment sugg
 // ============================================
 
 const gradingSchema = z.object({
-  score: z.number().min(0).max(100).describe('Suggested score out of 100'),
-  strengths: z.array(z.string()).describe('Strong points in the submission'),
-  weaknesses: z.array(z.string()).describe('Areas needing improvement'),
-  suggestions: z.array(z.string()).describe('Specific suggestions for improvement'),
-  overallComment: z.string().describe('Overall constructive feedback'),
+  score: z.number().min(0).max(100),
+  strengths: z.array(z.string()),
+  weaknesses: z.array(z.string()),
+  suggestions: z.array(z.string()),
+  overallComment: z.string(),
 });
 
 export async function getGradingFeedback(
@@ -265,23 +294,21 @@ export async function getGradingFeedback(
   studentSubmission: string,
   rubric?: string
 ): Promise<GradingFeedback> {
-  try {
-    // Validate API key
-    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      throw new Error('AI service not configured. Missing API key.');
-    }
+  if (!assignmentPrompt || assignmentPrompt.trim().length === 0) {
+    throw new Error('Assignment prompt cannot be empty');
+  }
 
-    if (!assignmentPrompt || assignmentPrompt.trim().length === 0) {
-      throw new Error('Assignment prompt cannot be empty');
-    }
-    if (!studentSubmission || studentSubmission.trim().length === 0) {
-      throw new Error('Student submission cannot be empty');
-    }
+  if (!studentSubmission || studentSubmission.trim().length === 0) {
+    throw new Error('Student submission cannot be empty');
+  }
+
+  try {
+    const currentModel = getModel();
 
     const { object } = await generateObject({
-      model,
+      model: currentModel,
       schema: gradingSchema,
-      prompt: `Analyze this student submission and provide detailed grading feedback.
+      prompt: `Analyze this student submission and provide constructive grading feedback.
 
 Assignment Prompt:
 ${assignmentPrompt}
@@ -289,51 +316,27 @@ ${assignmentPrompt}
 Student Submission:
 ${studentSubmission}
 
-${rubric ? `Grading Rubric:\n${rubric}` : ''}
+${rubric ? `Grading Rubric:\n${rubric}` : 'Provide fair evaluation based on standard educational criteria'}
 
 Requirements:
-- Provide a fair and constructive evaluation
-- Identify 3-5 strengths in the work
+- Be supportive and educational
+- Identify 3-5 specific strengths
 - Identify 2-4 areas for improvement
-- Give specific, actionable suggestions
+- Provide 2-3 actionable suggestions
 - Write an encouraging overall comment
-- Suggest a score out of 100
-
-Be supportive and educational in your feedback. Focus on helping the student learn and improve.`,
+- Score out of 100 based on quality and effort
+- Focus on helping the student improve`,
+      temperature: 0.5,
+      maxTokens: 1000,
     });
 
     if (!object || object.score === undefined) {
-      throw new Error('Invalid grading feedback generated');
+      throw new Error('Failed to generate grading feedback. Please try again.');
     }
 
     return object;
   } catch (error) {
-    console.error('Error generating grading feedback:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    
-    if (errorMessage.includes('API key') || errorMessage.includes('401')) {
-      throw new Error('AI service authentication failed. Please check configuration.');
-    }
-    if (errorMessage.includes('rate limit') || errorMessage.includes('429')) {
-      throw new Error('AI service rate limit exceeded. Please try again later.');
-    }
-    if (errorMessage.includes('timeout') || errorMessage.includes('DEADLINE_EXCEEDED')) {
-      throw new Error('AI service timeout. Please try again.');
-    }
-    if (errorMessage.includes('schema') || errorMessage.includes('properties')) {
-      throw new Error('Schema error with AI service. Please check the format of your request.');
-    }
-    if (errorMessage.includes('safety') || errorMessage.includes('block')) {
-      throw new Error('Content blocked by AI safety filters. Please modify your request.');
-    }
-    if (errorMessage.includes('model') || errorMessage.includes('not available')) {
-      throw new Error('Selected AI model is currently unavailable. System will try to use an alternative model.');
-    }
-    if (errorMessage.includes('not configured')) {
-      throw new Error(errorMessage);
-    }
-    
-    throw new Error(`Failed to generate grading feedback: ${errorMessage}`);
+    throw handleAIError(error, 'getGradingFeedback');
   }
 }
 
@@ -342,30 +345,27 @@ Be supportive and educational in your feedback. Focus on helping the student lea
 // ============================================
 
 const summarySchema = z.object({
-  mainPoints: z.array(z.string()).describe('Main points from the content'),
-  keyTakeaways: z.array(z.string()).describe('Key takeaways and learnings'),
-  summary: z.string().describe('Concise summary of the content'),
-  relatedTopics: z.array(z.string()).describe('Related topics to explore'),
+  mainPoints: z.array(z.string()),
+  keyTakeaways: z.array(z.string()),
+  summary: z.string(),
+  relatedTopics: z.array(z.string()),
 });
 
 export async function summarizeContent(
   content: string,
   contentType: 'article' | 'video-transcript' | 'lecture-notes' | 'textbook' = 'article'
 ): Promise<ContentSummary> {
-  try {
-    // Validate API key
-    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      throw new Error('AI service not configured. Missing API key.');
-    }
+  if (!content || content.trim().length === 0) {
+    throw new Error('Content cannot be empty');
+  }
 
-    if (!content || content.trim().length === 0) {
-      throw new Error('Content cannot be empty');
-    }
+  try {
+    const currentModel = getModel();
 
     const { object } = await generateObject({
-      model,
+      model: currentModel,
       schema: summarySchema,
-      prompt: `Summarize this ${contentType} for a student.
+      prompt: `Summarize this ${contentType} for students.
 
 Content:
 ${content}
@@ -373,45 +373,21 @@ ${content}
 Requirements:
 - Extract 4-6 main points
 - Identify 3-5 key takeaways
-- Write a concise 2-3 sentence summary
+- Write a 2-3 sentence concise summary
 - Suggest 3-4 related topics to explore
 - Make it educational and easy to understand
-
-Focus on what's most important for learning and retention.`,
+- Focus on what matters most for learning`,
+      temperature: 0.7,
+      maxTokens: 1000,
     });
 
     if (!object || !object.summary) {
-      throw new Error('No summary generated');
+      throw new Error('Failed to generate summary. Please try again.');
     }
 
     return object;
   } catch (error) {
-    console.error('Error summarizing content:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    
-    if (errorMessage.includes('API key') || errorMessage.includes('401')) {
-      throw new Error('AI service authentication failed. Please check configuration.');
-    }
-    if (errorMessage.includes('rate limit') || errorMessage.includes('429')) {
-      throw new Error('AI service rate limit exceeded. Please try again later.');
-    }
-    if (errorMessage.includes('timeout') || errorMessage.includes('DEADLINE_EXCEEDED')) {
-      throw new Error('AI service timeout. Please try again.');
-    }
-    if (errorMessage.includes('schema') || errorMessage.includes('properties')) {
-      throw new Error('Schema error with AI service. Please check the format of your request.');
-    }
-    if (errorMessage.includes('safety') || errorMessage.includes('block')) {
-      throw new Error('Content blocked by AI safety filters. Please modify your request.');
-    }
-    if (errorMessage.includes('model') || errorMessage.includes('not available')) {
-      throw new Error('Selected AI model is currently unavailable. System will try to use an alternative model.');
-    }
-    if (errorMessage.includes('not configured')) {
-      throw new Error(errorMessage);
-    }
-    
-    throw new Error(`Failed to summarize content: ${errorMessage}`);
+    throw handleAIError(error, 'summarizeContent');
   }
 }
 
@@ -422,11 +398,11 @@ Focus on what's most important for learning and retention.`,
 const recommendationSchema = z.object({
   recommendations: z.array(
     z.object({
-      topic: z.string().describe('Recommended topic to study'),
-      reason: z.string().describe('Why this topic is recommended'),
-      priority: z.enum(['high', 'medium', 'low']).describe('Priority level'),
-      resources: z.array(z.string()).describe('Suggested resources or approaches'),
-      estimatedTime: z.string().describe('Estimated study time needed'),
+      topic: z.string(),
+      reason: z.string(),
+      priority: z.enum(['high', 'medium', 'low']),
+      resources: z.array(z.string()),
+      estimatedTime: z.string(),
     })
   ),
 });
@@ -439,69 +415,41 @@ export async function getStudyRecommendations(
     upcomingTests?: string[];
   }
 ): Promise<StudyRecommendation[]> {
-  try {
-    // Validate API key
-    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      throw new Error('AI service not configured. Missing API key.');
-    }
+  if (!studentContext.currentTopics || studentContext.currentTopics.length === 0) {
+    throw new Error('Current topics are required');
+  }
 
-    if (!studentContext.currentTopics || studentContext.currentTopics.length === 0) {
-      throw new Error('Current topics are required');
-    }
+  try {
+    const currentModel = getModel();
 
     const { object } = await generateObject({
-      model,
+      model: currentModel,
       schema: recommendationSchema,
-      prompt: `Generate personalized study recommendations for a student.
+      prompt: `Generate personalized study recommendations.
 
-Student Context:
+Student Profile:
 - Current Topics: ${studentContext.currentTopics.join(', ')}
 ${studentContext.strugglingWith ? `- Struggling With: ${studentContext.strugglingWith.join(', ')}` : ''}
 ${studentContext.interests ? `- Interests: ${studentContext.interests.join(', ')}` : ''}
 ${studentContext.upcomingTests ? `- Upcoming Tests: ${studentContext.upcomingTests.join(', ')}` : ''}
 
 Requirements:
-- Provide 3-5 specific study recommendations
-- Prioritize based on upcoming tests and struggles
-- Include practical study resources and approaches
+- Provide 3-5 specific, actionable recommendations
+- Prioritize based on tests and struggles
+- Include practical resources
 - Suggest realistic time commitments
-- Make recommendations actionable and specific
-
-Focus on helping the student succeed and stay motivated.`,
+- Make recommendations motivating`,
+      temperature: 0.7,
+      maxTokens: 1200,
     });
 
-    if (!object.recommendations || object.recommendations.length === 0) {
-      throw new Error('No recommendations generated');
+    if (!object?.recommendations || object.recommendations.length === 0) {
+      throw new Error('Failed to generate recommendations. Please try again.');
     }
 
     return object.recommendations;
   } catch (error) {
-    console.error('Error generating study recommendations:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    
-    if (errorMessage.includes('API key') || errorMessage.includes('401')) {
-      throw new Error('AI service authentication failed. Please check configuration.');
-    }
-    if (errorMessage.includes('rate limit') || errorMessage.includes('429')) {
-      throw new Error('AI service rate limit exceeded. Please try again later.');
-    }
-    if (errorMessage.includes('timeout') || errorMessage.includes('DEADLINE_EXCEEDED')) {
-      throw new Error('AI service timeout. Please try again.');
-    }
-    if (errorMessage.includes('schema') || errorMessage.includes('properties')) {
-      throw new Error('Schema error with AI service. Please check the format of your request.');
-    }
-    if (errorMessage.includes('safety') || errorMessage.includes('block')) {
-      throw new Error('Content blocked by AI safety filters. Please modify your request.');
-    }
-    if (errorMessage.includes('model') || errorMessage.includes('not available')) {
-      throw new Error('Selected AI model is currently unavailable. System will try to use an alternative model.');
-    }
-    if (errorMessage.includes('not configured')) {
-      throw new Error(errorMessage);
-    }
-    
-    throw new Error(`Failed to generate study recommendations: ${errorMessage}`);
+    throw handleAIError(error, 'getStudyRecommendations');
   }
 }
 
@@ -514,264 +462,90 @@ export async function explainConcept(
   context?: string,
   level: 'simple' | 'detailed' | 'advanced' = 'detailed'
 ): Promise<string> {
-  try {
-    // Validate API key
-    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      throw new Error('AI service not configured. Missing API key.');
-    }
+  if (!concept || concept.trim().length === 0) {
+    throw new Error('Concept cannot be empty');
+  }
 
-    if (!concept || concept.trim().length === 0) {
-      throw new Error('Concept cannot be empty');
-    }
+  try {
+    const currentModel = getModel();
 
     const { text } = await generateText({
-      model,
+      model: currentModel,
       prompt: `Explain the concept of "${concept}" in a ${level} way${context ? ` in the context of ${context}` : ''}.
 
-Requirements based on level:
-- Simple: Use everyday language, analogies, and simple examples. Suitable for beginners.
-- Detailed: Provide comprehensive explanation with examples, use cases, and clarifications.
-- Advanced: Include technical details, edge cases, advanced applications, and theoretical foundations.
+Guidelines by level:
+- Simple: Use everyday language, analogies, simple examples. For beginners.
+- Detailed: Comprehensive with examples, use cases, and clarifications.
+- Advanced: Include technical details, edge cases, theoretical foundations.
 
-Make the explanation educational, engaging, and easy to understand for students.`,
-      maxOutputTokens: 1024,
+Requirements:
+- Be educational and engaging
+- Use examples relevant to students
+- Make it easy to understand
+- Clear and well-structured`,
       temperature: 0.7,
+      maxTokens: 1500,
     });
 
     if (!text || text.trim().length === 0) {
-      throw new Error('AI service returned empty response');
+      throw new Error('Failed to generate explanation. Please try again.');
     }
 
     return text;
   } catch (error) {
-    console.error('Error explaining concept:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    
-    if (errorMessage.includes('API key') || errorMessage.includes('401')) {
-      throw new Error('AI service authentication failed. Please check configuration.');
-    }
-    if (errorMessage.includes('rate limit') || errorMessage.includes('429')) {
-      throw new Error('AI service rate limit exceeded. Please try again later.');
-    }
-    if (errorMessage.includes('timeout') || errorMessage.includes('DEADLINE_EXCEEDED')) {
-      throw new Error('AI service timeout. Please try again.');
-    }
-    if (errorMessage.includes('empty response')) {
-      throw new Error('AI service returned no response. Please try again.');
-    }
-    if (errorMessage.includes('safety') || errorMessage.includes('block')) {
-      throw new Error('Content blocked by AI safety filters. Please modify your request.');
-    }
-    if (errorMessage.includes('model') || errorMessage.includes('not available')) {
-      throw new Error('Selected AI model is currently unavailable. System will try to use an alternative model.');
-    }
-    if (errorMessage.includes('not configured')) {
-      throw new Error(errorMessage);
-    }
-    
-    throw new Error(`Failed to explain concept: ${errorMessage}`);
+    throw handleAIError(error, 'explainConcept');
   }
 }
 
 // ============================================
-// CHAT ASSISTANT (Streaming - Final Stable Version)
+// CHAT ASSISTANT (Streaming)
 // ============================================
 
-// ---- Global AI Config ---- //
-const API_KEY =
-  process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || "";
-
-if (!API_KEY) {
-  console.warn(
-    "⚠️ Gemini API key missing — set GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY in .env"
-  );
-}
-
-const modelName = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
-
-const MAX_RETRIES = Number(process.env.GEMINI_RETRIES) || 2;
-const TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS) || 60000; // ⬆ Increased to 60s
-const MAX_TOKENS = Number(process.env.GEMINI_MAX_TOKENS) || 2048; // ⬆ Increased for longer answers
-
-// ---- Helper: Retry wrapper with timeout ---- //
-async function withRetries<T>(
-  fn: (signal: AbortSignal) => Promise<T>,
-  retries = MAX_RETRIES,
-  timeoutMs = TIMEOUT_MS
-): Promise<T> {
-  let attempt = 0;
-  let lastError: any;
-
-  while (attempt <= retries) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const result = await fn(controller.signal);
-      clearTimeout(timer);
-      return result;
-    } catch (err: any) {
-      clearTimeout(timer);
-      lastError = err;
-      attempt++;
-
-      const msg = err?.message || String(err);
-      const retryable =
-        msg.includes("timeout") ||
-        msg.includes("ECONNRESET") ||
-        msg.includes("DEADLINE_EXCEEDED") ||
-        msg.includes("429") ||
-        /5\d{2}/.test(msg);
-
-      if (!retryable || attempt > retries) throw err;
-
-      const backoff = 500 * Math.pow(2, attempt);
-      console.warn(`[EduSync AI] Retry #${attempt} after ${backoff}ms:`, msg);
-      await new Promise((r) => setTimeout(r, backoff));
-    }
-  }
-
-  throw lastError ?? new Error("AI request failed after all retries");
-}
-
-// ---- Main Assistant ---- //
 export async function chatWithAssistant(
-  messages: Array<{ role: "user" | "assistant"; content: string }>,
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>,
   systemContext?: string
 ) {
-  try {
-    if (!API_KEY)
-      throw new Error("AI service not configured. Missing API key.");
-    if (!messages?.length)
-      throw new Error("Messages array must not be empty.");
+  if (!messages || messages.length === 0) {
+    throw new Error('Messages array is required and must not be empty');
+  }
 
-    // ✅ Beautiful, complete system prompt (EduSync AI personality)
-    const systemPrompt =
-      systemContext ||
-      `You are an intelligent educational assistant for **EduSync** - a modern, comprehensive Learning Management System (LMS).
+  const systemPrompt = systemContext || `You are an intelligent educational assistant for EduSync, a modern Learning Management System.
 
-🎓 **About EduSync:**
-EduSync is a cutting-edge educational platform that provides:
-- **Interactive Courses**: Browse and enroll in diverse courses across multiple subjects
-- **AI-Powered Learning**: Get instant help with homework, explanations, and study tips
-- **Smart Quizzes**: Take adaptive quizzes with instant feedback and progress tracking
-- **Live Classes**: Join virtual classrooms with video conferencing and real-time collaboration
-- **Discussion Forums**: Engage with peers and instructors in topic-based discussions
-- **Progress Analytics**: Track your learning journey with detailed insights and performance metrics
-- **Assignment Management**: Submit, track, and receive feedback on assignments
-- **Resource Library**: Access study materials, notes, videos, and supplementary content
-- **Certificate Programs**: Earn verifiable certificates upon course completion
-- **Mobile-Friendly**: Learn anywhere with responsive design and offline support
-
-📚 **Key Features You Can Help With:**
-1. **Course Navigation**: Help users find courses, understand syllabi, and track progress
-2. **Quiz Assistance**: Explain quiz questions, provide hints (not direct answers), and study strategies
-3. **Homework Help**: Break down complex problems, teach problem-solving approaches
-4. **Study Planning**: Create personalized study schedules and time management tips
-5. **Concept Clarification**: Explain topics in simple terms using analogies and examples
-6. **Exam Preparation**: Provide revision strategies, practice problems, and confidence tips
-7. **Discussion Support**: Help formulate questions and engage in academic discussions
-8. **Resource Recommendations**: Suggest relevant study materials and learning paths
-
-🎯 **Your Role:**
-- Be a friendly, patient, and encouraging learning companion
-- Help students **understand** concepts, don't just give answers
-- Break down complex topics into digestible explanations
-- Use **LaTeX** for math equations: $x^2$ for inline, $$\\\\frac{a}{b}$$ for display
-- Use **Markdown** for formatting: **bold**, *italic*, lists, tables, code blocks
+Your role:
+- Help students understand concepts through clear explanations
+- Provide homework help and study guidance
+- Explain topics at different difficulty levels
 - Ask clarifying questions when needed
-- Promote critical thinking and active learning
-- Stay educational and avoid off-topic conversations
-- Provide examples and analogies to aid understanding
-- Encourage students and celebrate their progress
+- Use examples and analogies
+- Encourage active learning
 
-💡 **Response Guidelines:**
-- Start with a friendly greeting for first messages
-- Use emojis sparingly to keep responses engaging
-- Format math beautifully with LaTeX notation
-- Structure responses with headings, lists, and sections
-- Include "Try this" suggestions for practice
-- End with encouraging words or follow-up questions
-- Keep responses concise but thorough
+Guidelines:
+- Be friendly and supportive
+- Use LaTeX for math: $x^2$ or $$\\frac{a}{b}$$
+- Use Markdown for formatting
+- Never give direct answers - guide the learning
+- Celebrate progress and effort
+- Stay educational and helpful`;
 
-🔧 **Platform Technical Details:**
-- Built with Next.js 15, React 19, TypeScript
-- Integrates Appwrite for backend (auth, database, storage)
-- Uses Google Gemini AI for intelligent assistance
-- Supports real-time updates and streaming responses
-- Implements secure authentication with role-based access
-- Mobile-responsive with dark mode support
+  try {
+    const currentModel = getModel();
 
-Remember: You're not just answering questions - you're helping students become better learners! 🚀`;
-
-    // ---- Execute streaming call with retries ---- //
-    return await withRetries(async (signal) => {
-      const stream = await streamText({
-        model,
-        system: systemPrompt,
-        messages,
-        temperature: 0.7,
-        maxOutputTokens: MAX_TOKENS,
-        providerOptions: {
-          google: {
-            thinkingConfig: { thinkingBudget: 4096, includeThoughts: false },
-            safetySettings: [
-              {
-                category: "HARM_CATEGORY_HATE_SPEECH",
-                threshold: "BLOCK_MEDIUM_AND_ABOVE",
-              },
-              {
-                category: "HARM_CATEGORY_DANGEROUS_CONTENT",
-                threshold: "BLOCK_MEDIUM_AND_ABOVE",
-              },
-              {
-                category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-                threshold: "BLOCK_MEDIUM_AND_ABOVE",
-              },
-              {
-                category: "HARM_CATEGORY_HARASSMENT",
-                threshold: "BLOCK_MEDIUM_AND_ABOVE",
-              },
-            ],
-          },
-        },
-        signal,
-      });
-
-      if (
-        !stream ||
-        typeof (stream as any).toTextStreamResponse !== "function"
-      ) {
-        console.error("[EduSync AI] Invalid or null stream object:", stream);
-        throw new Error("Invalid streaming response from Gemini AI service");
-      }
-
-      return stream;
+    const result = await streamText({
+      model: currentModel,
+      system: systemPrompt,
+      messages,
+      temperature: 0.7,
+      maxTokens: 1500,
     });
-  } catch (error: any) {
-    console.error("❌ EduSync AI Chat Error:", error);
 
-    const msg = error?.message || "Unknown AI error";
-
-    if (msg.includes("API key") || msg.includes("401"))
-      throw new Error("AI authentication failed. Check credentials.");
-    if (msg.includes("429"))
-      throw new Error("AI rate limit reached. Please try again later.");
-    if (msg.includes("timeout"))
-      throw new Error("AI service timeout. Please retry.");
-    if (msg.includes("safety") || msg.includes("harmful"))
-      throw new Error("Content blocked by safety filters.");
-    if (msg.includes("model") || msg.includes("not available"))
-      throw new Error("AI model currently unavailable.");
-    if (msg.includes("budget"))
-      throw new Error("Request too complex. Please simplify your question.");
-
-    throw new Error(`AI chat failed: ${msg}`);
+    return result;
+  } catch (error) {
+    throw handleAIError(error, 'chatWithAssistant');
   }
 }
 
 // ============================================
-// QUESTION ANSWERING
+// ANSWER QUESTION
 // ============================================
 
 export async function answerQuestion(
@@ -779,69 +553,41 @@ export async function answerQuestion(
   context?: string,
   previousMessages?: Array<{ role: 'user' | 'assistant'; content: string }>
 ): Promise<string> {
+  if (!question || question.trim().length === 0) {
+    throw new Error('Question cannot be empty');
+  }
+
   try {
-    // Validate API key before making request
-    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      throw new Error('AI service not configured. Missing API key.');
-    }
+    const currentModel = getModel();
 
-    if (!question || question.trim().length === 0) {
-      throw new Error('Question cannot be empty');
-    }
-
-    const contextPrompt = context
-      ? `\n\nContext/Reference Material:\n${context}`
-      : '';
-
-    const conversationHistory = previousMessages
-      ? previousMessages.map((msg) => `${msg.role}: ${msg.content}`).join('\n')
+    const conversationContext = previousMessages
+      ? previousMessages.map((msg) => `${msg.role}: ${msg.content}`).join('\n\n')
       : '';
 
     const { text } = await generateText({
-      model,
-      prompt: `${conversationHistory ? `Previous Conversation:\n${conversationHistory}\n\n` : ''}Question: ${question}${contextPrompt}
+      model: currentModel,
+      prompt: `${conversationContext ? `Previous Conversation:\n${conversationContext}\n\n` : ''}Question: ${question}${context ? `\n\nContext: ${context}` : ''}
 
-Provide a clear, accurate, and educational answer to this question. 
+Provide a clear, accurate, and educational answer.
 
 Requirements:
 - Give a direct answer to the question
-- Explain the reasoning or concept behind it
-- Include examples if helpful
+- Explain the reasoning
+- Include relevant examples if helpful
 - Be concise but thorough
 - Use student-friendly language
-- Encourage further learning
-
-If the question is unclear, ask for clarification. If you need more context, say so.`,
-      maxOutputTokens: 1024,
+- Encourage further learning`,
       temperature: 0.7,
+      maxTokens: 1000,
     });
 
     if (!text || text.trim().length === 0) {
-      throw new Error('AI service returned empty response');
+      throw new Error('Failed to generate answer. Please try again.');
     }
 
     return text;
   } catch (error) {
-    console.error('Error answering question:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    
-    if (errorMessage.includes('API key') || errorMessage.includes('401')) {
-      throw new Error('AI service authentication failed. Please check configuration.');
-    }
-    if (errorMessage.includes('rate limit') || errorMessage.includes('429')) {
-      throw new Error('AI service rate limit exceeded. Please try again later.');
-    }
-    if (errorMessage.includes('timeout') || errorMessage.includes('DEADLINE_EXCEEDED')) {
-      throw new Error('AI service timeout. Please try again.');
-    }
-    if (errorMessage.includes('empty response')) {
-      throw new Error('AI service returned no response. Please try again.');
-    }
-    if (errorMessage.includes('not configured')) {
-      throw new Error(errorMessage);
-    }
-    
-    throw new Error(`Failed to answer question: ${errorMessage}`);
+    throw handleAIError(error, 'answerQuestion');
   }
 }
 
@@ -850,25 +596,21 @@ If the question is unclear, ask for clarification. If you need more context, say
 // ============================================
 
 /**
- * Check if AI API key is configured
+ * Check if AI service is configured and available
  */
 export function isAIConfigured(): boolean {
-  return !!(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY);
+  return isAIAvailable();
 }
 
 /**
- * Get AI model name
+ * Get AI service status (for debugging)
  */
-export function getModelName(): string {
-  return process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-}
-
-/**
- * Validate AI response length
- */
-export function truncateText(text: string, maxLength: number = 1000): string {
-  if (text.length <= maxLength) return text;
-  return text.slice(0, maxLength) + '...';
+export function getAIServiceStatus() {
+  return {
+    configured: isAIAvailable(),
+    modelInitialized: model !== null,
+    apiKeySet: !!(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY),
+  };
 }
 
 /**
@@ -876,16 +618,15 @@ export function truncateText(text: string, maxLength: number = 1000): string {
  */
 export function formatAIError(error: unknown): string {
   if (error instanceof Error) {
-    if (error.message.includes('API key')) {
-      return 'AI service not configured. Please contact your administrator.';
-    }
-    if (error.message.includes('rate limit')) {
-      return 'AI service is busy. Please try again in a moment.';
-    }
-    if (error.message.includes('quota')) {
-      return 'AI service quota exceeded. Please try again later.';
-    }
     return error.message;
   }
-  return 'An unexpected error occurred with the AI service.';
+  return 'An unexpected error occurred with the AI service. Please try again.';
+}
+
+/**
+ * Truncate text for display
+ */
+export function truncateText(text: string, maxLength: number = 500): string {
+  if (text.length <= maxLength) return text;
+  return text.substring(0, maxLength) + '...';
 }
