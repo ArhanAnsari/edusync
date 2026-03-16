@@ -128,17 +128,13 @@ export async function loginWithGitHub(): Promise<void> {
   try {
     const appUrl = getBaseUrl();
 
-    // Get OAuth token instead of auto redirect
-    const oauthResponse = await account.createOAuth2Token(
+    // Use the correct OAuth2 session creation method
+    // This automatically handles the OAuth flow and redirects the user to GitHub
+    await account.createOAuth2Session(
       OAuthProvider.Github,
-      `${appUrl}/auth/callback/github`,
-      `${appUrl}/login`
+      `${appUrl}/auth/callback/github`, // Redirect URL after successful authentication
+      `${appUrl}/login` // Failure URL if user cancels
     );
-
-    // Redirect the user manually (for SSR/Next.js routing safety)
-    if (oauthResponse?.url) {
-      window.location.href = oauthResponse.url;
-    }
   } catch (error: any) {
     console.error("GitHub OAuth initiation failed:", error);
     throw new Error(error.message || "Failed to initiate GitHub OAuth");
